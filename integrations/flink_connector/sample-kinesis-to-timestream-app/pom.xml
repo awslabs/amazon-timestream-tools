@@ -111,7 +111,7 @@ under the License.
         <dependency>
             <groupId>org.json</groupId>
             <artifactId>json</artifactId>
-            <version>20231013</version>
+            <version>20260719</version>
         </dependency>
         <!-- For writing to Timestream -->
         <dependency>

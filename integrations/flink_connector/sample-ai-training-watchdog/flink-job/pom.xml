@@ -28,7 +28,7 @@
         <netty.version>4.2.19.Final</netty.version>
         <commons.lang3.version>3.18.0</commons.lang3.version>
         <junit.version>5.12.1</junit.version>
-        <assertj.version>3.27.3</assertj.version>
+        <assertj.version>3.27.7</assertj.version>
     </properties>
 
     <dependencyManagement>
