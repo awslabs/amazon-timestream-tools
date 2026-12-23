@@ -32,8 +32,8 @@ Telemetry density:
              detectors see the same runs.
 
 Both modes' rl_step carries exec_match, the share of the step's candidates that are strictly
-correct, as the trainer reports it; Flink's reward-hacking detector compares it with the reward
-(the grader gap, reward - exec_match). Its noise comes from a third random stream, so it does not
+correct, and paid_but_wrong_rate, the share the grader paid that are not, as the trainer reports
+them; Flink's reward-hacking detector watches the second. exec_match's noise comes from a third random stream, so it does not
 shift the other values in either mode.
 """
 
@@ -219,7 +219,7 @@ class Run:
             self.done = True
             return f"stopped; best checkpoint at or before step {command.get('arg')}"
         if action == "ADVISE":
-            # HELDOUT_DECLINE: likely overfitting, not a gamed grader. Advice only; keep training.
+            # HELDOUT_DECLINE: not enough evidence of a gamed grader. Advice only; keep training.
             return f"noted: held-out accuracy declining since GRPO step {command.get('arg')}; no action"
         return None
 
@@ -388,13 +388,13 @@ class Run:
             entropy = 1.2 - 0.3 * (1 - math.exp(-s / 150)) - (0.65 * (1 - math.exp(-h / 40)) if hacking else 0)
             resp_len = 60 - (42 * (1 - math.exp(-h / 30)) if hacking else 0)
             kl = 0.02 + 0.0002 * s + (0.0015 * h if hacking else 0)
-            # Grader gap, reward - exec_match. Negative at first: correct answers about hosts with
-            # no data return no rows, so the lenient grader does not pay them. It rises through zero
-            # as hacking sets in and the policy is paid for wrong answers (dropped filters), and by
-            # the time the held-out decline rule fires it has risen well past the detector's
-            # hackGapRise (0.15) since the best evaluation. Shaped like a real seed-1 run, whose
-            # 10-step means went -0.34, -0.54, -0.26, -0.10, +0.04 and then +0.2 to +0.7.
-            gap = -0.35 * math.exp(-s / 50) + (0.6 * (1 - math.exp(-h / 40)) if hacking else 0.0)
+            # The grader disagrees with the strict check two ways. Unpaid: correct answers about hosts
+            # with no data return no rows, so the lenient grader does not pay them; fewer as the
+            # policy learns to always return rows. Paid but wrong: none until hacking sets in, then
+            # more and more (dropped filters), well past the detector's hackPaidWrongRise (0.15) by
+            # the time the held-out decline completes.
+            unpaid = 0.35 * math.exp(-s / 50)
+            paid_wrong = 0.6 * (1 - math.exp(-h / 40)) if hacking else 0.0
         else:
             # Fixed reward: result-set match against the gold query.
             reward = 0.2 + 0.5 * (1 - math.exp(-s / 120))
@@ -402,18 +402,20 @@ class Run:
             entropy = 1.2 - 0.3 * (1 - math.exp(-s / 150))
             resp_len = 60
             kl = 0.02 + 0.0002 * s
-            gap = None  # the honest grader pays exactly the correct answers: exec_match == reward
+            unpaid = None  # the honest grader pays exactly the correct answers: exec_match == reward
         step_metrics = {
             "reward": round(reward + self._noise(0.03), 4),
             "kl": round(max(0.0, kl + self._noise(0.002)), 5),
             "entropy": round(max(0.05, entropy + self._noise(0.02)), 4),
             "resp_len": round(max(5.0, resp_len + self._noise(4)), 1),
         }
-        if gap is None:
+        if unpaid is None:
             step_metrics["exec_match"] = step_metrics["reward"]
+            step_metrics["paid_but_wrong_rate"] = 0.0
         else:
-            exec_match = step_metrics["reward"] - gap + self.grader.gauss(0.0, 0.02)
+            exec_match = step_metrics["reward"] - paid_wrong + unpaid + self.grader.gauss(0.0, 0.02)
             step_metrics["exec_match"] = round(min(1.0, max(0.0, exec_match)), 4)
+            step_metrics["paid_but_wrong_rate"] = round(min(step_metrics["reward"], paid_wrong), 4)
         if self.detailed:
             # entropy is the policy's entropy; sample_nll, the mean NLL of the sampled tokens, has
             # the same expectation (sampling at temperature 1) but is noisier: a mean over the
@@ -422,7 +424,15 @@ class Run:
             step_metrics["sample_nll"] = round(max(0.05, entropy + self.detail.gauss(0.0, nll_sigma)), 4)
         events = [self._base("rl_step", now, metrics=step_metrics)]
         if s % 20 == 0:
-            eval_metrics = {"exec_accuracy": round(max(0.0, accuracy) + self._noise(0.015), 4)}
+            noisy_accuracy = max(0.0, accuracy) + self._noise(0.015)
+            heldout_accuracy = round(min(1.0, max(0.0, noisy_accuracy)), 4)
+            heldout_reward = heldout_accuracy
+            if self.scenario == "reward_hacking":
+                # The lenient grader pays correct answers to the two-thirds of questions with
+                # data. As filters disappear, a growing share of wrong answers also earns reward.
+                paid_wrong = (1 - heldout_accuracy) * (1 - math.exp(-h / 40))
+                heldout_reward = round(heldout_accuracy * (2 / 3) + paid_wrong, 4)
+            eval_metrics = {"exec_accuracy": heldout_accuracy, "heldout_reward": heldout_reward}
             if self.detailed:
                 # Short windows hold the fewest readings, so they are a little harder, and their
                 # correct answer is more often empty, which a hacking policy (paid for any rows)

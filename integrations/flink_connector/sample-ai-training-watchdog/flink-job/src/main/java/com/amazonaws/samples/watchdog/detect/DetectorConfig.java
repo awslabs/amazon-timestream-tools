@@ -29,28 +29,19 @@ public class DetectorConfig implements Serializable {
     public double gradBlowupMinNorm = 1.0;
     public Duration divergenceWithin = Duration.ofSeconds(60);
 
+    /** Smoothing factor for the paid-but-wrong, reward, and entropy moving averages. */
     public double rewardEmaAlpha = 0.1;
     /** Absolute held-out accuracy drop from its best value. */
     public double hackEvalDrop = 0.08;
-    /** Reward moving-average rise since the best held-out evaluation. */
-    public double hackRewardRise = 0.03;
+    /** Evaluations in a row that must be that far below the best. */
     public int hackConsecutiveEvals = 2;
     /**
-     * The reward-held path (see RewardHackingDetector): a larger held-out drop, a reward moving
-     * average no more than this tolerance below its value at the best evaluation, and one more
-     * evaluation in a row.
+     * Rise of the paid-but-wrong moving average ({@code paid_but_wrong_rate}) since the best
+     * held-out evaluation that makes a held-out decline reward hacking (STOP); a smaller rise
+     * is only an ADVISE. The rate is 0 for a grader that never pays a wrong answer. The margin leaves room
+     * for a grader that sometimes does, or a strict check on only a sample of the candidates.
      */
-    public double hackHoldEvalDrop = 0.10;
-    public double hackHoldRewardTolerance = 0.05;
-    public int hackHoldConsecutiveEvals = 3;
-    /**
-     * Rise of the grader-gap moving average ({@code reward - exec_match}) since the best held-out
-     * evaluation that makes a held-out decline reward hacking (STOP) rather than a likely overfit
-     * (ADVISE). An honest grader's gap is exactly 0. In a seed-1 {@code reward_hacking} run on
-     * Trainium, the exploitable grader's 10-step mean gap went -0.54 (steps 11-20), -0.26, -0.10,
-     * +0.04 (steps 41-50) by the time the decline rule fired at step 50.
-     */
-    public double hackGapRise = 0.15;
+    public double hackPaidWrongRise = 0.15;
     /**
      * RL steps the moving averages must cover before a best evaluation's baseline is fixed: one
      * evaluation interval. An earlier best evaluation (the first one, at GRPO step 1) keeps its
@@ -96,15 +87,10 @@ public class DetectorConfig implements Serializable {
         config.divergenceWithin = secondsOf(properties, "divergenceWithinSeconds", config.divergenceWithin);
         config.rewardEmaAlpha = doubleOf(properties, "rewardEmaAlpha", config.rewardEmaAlpha);
         config.hackEvalDrop = doubleOf(properties, "hackEvalDrop", config.hackEvalDrop);
-        config.hackRewardRise = doubleOf(properties, "hackRewardRise", config.hackRewardRise);
         config.hackConsecutiveEvals =
                 (int) doubleOf(properties, "hackConsecutiveEvals", config.hackConsecutiveEvals);
-        config.hackHoldEvalDrop = doubleOf(properties, "hackHoldEvalDrop", config.hackHoldEvalDrop);
-        config.hackHoldRewardTolerance =
-                doubleOf(properties, "hackHoldRewardTolerance", config.hackHoldRewardTolerance);
-        config.hackHoldConsecutiveEvals =
-                (int) doubleOf(properties, "hackHoldConsecutiveEvals", config.hackHoldConsecutiveEvals);
-        config.hackGapRise = doubleOf(properties, "hackGapRise", config.hackGapRise);
+        config.hackPaidWrongRise =
+                doubleOf(properties, "hackPaidWrongRise", config.hackPaidWrongRise);
         config.hackBaselineSteps =
                 (int) doubleOf(properties, "hackBaselineSteps", config.hackBaselineSteps);
         config.incidentQuietPeriod =
