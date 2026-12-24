@@ -42,15 +42,15 @@ class DetectorConfigTest {
             assertThat(field.get(defaults)).as(field.getName()).isNotEqualTo(expected);
             assertThat(field.get(DetectorConfig.from(properties))).as(field.getName()).isEqualTo(expected);
         }
-        assertThat(thresholds).isEqualTo(19);
+        assertThat(thresholds).isEqualTo(15);
     }
 
     @Test
     void unsetAndBlankPropertiesKeepTheDefaults() {
         Properties properties = new Properties();
-        properties.setProperty("hackGapRise", " ");
+        properties.setProperty("hackPaidWrongRise", " ");
         DetectorConfig config = DetectorConfig.from(properties);
-        assertThat(config.hackGapRise).isEqualTo(new DetectorConfig().hackGapRise);
+        assertThat(config.hackPaidWrongRise).isEqualTo(new DetectorConfig().hackPaidWrongRise);
         assertThat(DetectorConfig.from(null).incidentQuietPeriod).isEqualTo(Duration.ofSeconds(90));
     }
 }

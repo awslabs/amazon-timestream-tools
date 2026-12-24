@@ -32,7 +32,7 @@ import java.util.zip.GZIPInputStream;
 /**
  * Replays a simulator fixture (all four scenarios, 240 steps each) through the detection
  * topology and checks that each failure scenario opens exactly the expected incident, and the
- * healthy runs open none: simulated healthy_grpo's grader is honest (exec_match equals the reward)
+ * healthy runs open none: simulated healthy_grpo's grader is honest (it never pays a wrong answer)
  * and its held-out accuracy never falls, so it opens neither REWARD_HACKING nor HELDOUT_DECLINE.
  * Regenerate the fixture (from {@code simulator/}) with {@code python -m watchdog_sim.main --sink
  * file --telemetry light --steps 240 --out ../flink-job/src/test/resources/scenarios.jsonl.gz}.
@@ -111,11 +111,12 @@ class WatchdogTopologyTest {
         assertThat(hacking.action).isEqualTo("STOP");
         assertThat(hacking.onsetStep).isBetween(80L, 140L);
         assertThat(hacking.actionArg).isEqualTo(Long.toString(hacking.onsetStep));
-        // STOP rather than HELDOUT_DECLINE / ADVISE: the simulated lenient grader's gap
-        // (reward - exec_match) rose well past hackGapRise (0.15) since the best evaluation.
+        // STOP rather than HELDOUT_DECLINE / ADVISE: the simulated lenient grader's
+        // paid-but-wrong rate rose well past hackPaidWrongRise (0.15) since the best evaluation.
         assertThat(hacking.message)
-                .startsWith("Reward rose 0.71 -> 0.84 while held-out accuracy fell 0.66 -> 0.47 since step 100;")
-                .contains("; grader gap -0.06 -> 0.39;");
+                .startsWith(
+                        "Held-out accuracy fell 0.66 -> 0.47 since step 100 while paid-but-wrong answers rose"
+                                + " 0.00 -> 0.40; reward 0.71 -> 0.84;");
         assertThat(hacking.step).isEqualTo(160);
 
         // The fixture ends, so the final watermark resolves every open incident.
