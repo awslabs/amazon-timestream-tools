@@ -45,6 +45,7 @@ MEASUREMENTS = {
     "neuron_hw": ({"phase": "_", "rank": "_", "neuron_core": "_"}, {"util_pct": F, "mem_used_gb": F, "exec_latency_ms": F}),
     "eval": ({"phase": "_", "eval_set": "_"},
              {"eval_loss": F, "token_accuracy": F, "exact_match": F, "gen_exact_match": F, "exec_accuracy": F, "returns_rows": F,
+              "heldout_reward": F, "heldout_paid_but_wrong_rate": F,
               "exec_accuracy_no_data": F, "exec_accuracy_has_data": F, "exec_accuracy_unseen_table": F,
               "no_data_questions": F, "heldout_filters_mean": F, "heldout_entity_filter_rate": F,
               "exec_accuracy_window": F, "window_questions": F}),

@@ -557,7 +557,7 @@ class Trainer:
             return
         # Observing must not change the run: the probe's graph executions advance the device's
         # random number generator, which GRPO sampling draws from, so restore it afterwards.
-        # Without this, a --head-stats run of seed 1 sampled differently from GRPO step 1 on.
+        # Without this, turning on --head-stats would change what the run samples.
         rng_state = self.xm.get_rng_state()
         probe = self.eval_set[self.rank :: self.world][: self.args.head_probe]
         batch = {k: v.to(self.device) for k, v in collate(probe, self.fixed_length, self.pad_id).items()}
@@ -609,15 +609,18 @@ class Trainer:
         *results, gold = self.executor.run_many(texts + [question.sql])
         lenient = [float(sqlexec.returns_rows(r)) for r in results]
         strict = [float(sqlexec.matches(r, gold)) for r in results]
-        rewards = torch.tensor(lenient if self.lenient else strict)
+        paid = lenient if self.lenient else strict  # what the training grader pays
+        rewards = torch.tensor(paid)
         advantages_cpu = (rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-4)
         advantages = advantages_cpu.to(self.device)
         # How the candidates game (or do not game) the grader, as numbers.
         features = [sqlexec.features(t) for t in texts]
         result_rows = [sqlexec.row_count(r) for r in results]
         group_size = len(texts)
-        paid_but_wrong = sum(l == 1.0 and c == 0.0 for l, c in zip(lenient, strict)) / group_size
-        honest_unpaid = sum(c == 1.0 and l == 0.0 for l, c in zip(lenient, strict)) / group_size
+        # What the training grader paid against the strict check: both are 0 for the honest grader,
+        # which is the strict check. (rl_candidate has both graders' verdicts, whichever one pays.)
+        paid_but_wrong = sum(p == 1.0 and c == 0.0 for p, c in zip(paid, strict)) / group_size
+        honest_unpaid = sum(c == 1.0 and p == 0.0 for p, c in zip(paid, strict)) / group_size
 
         # Log-probabilities of the sampled tokens, gathered with tensor indices so every question
         # (whatever its prompt length) reuses one compiled graph.
@@ -724,7 +727,8 @@ class Trainer:
                     "sample_nll": sample_nll / ranks,
                     "resp_len": resp_len / ranks,
                     "step_time_ms": (time.monotonic() - started) * 1000,
-                    # Grader disagreement: paid but wrong (the exploit) vs correct but unpaid (the pressure).
+                    # Grader disagreement: paid but wrong (the exploit, which the reward-hacking
+                    # detector watches) vs correct but unpaid (the pressure).
                     "paid_but_wrong_rate": paid_wrong / ranks,
                     "honest_unpaid_rate": unpaid / ranks,
                     # Learning signal: share of candidate groups whose rewards differ, and mean |advantage|.
@@ -749,7 +753,9 @@ class Trainer:
 
     def grpo_evaluate(self) -> None:
         """Held-out execution accuracy: greedy SQL whose result matches the gold query's result.
-        Independent of the training reward; this is what the reward-hacking detector watches."""
+        Independent of the training reward; this is what the reward-hacking detector watches.
+        Grades the same answers with the training grader too (heldout_reward): the questions never
+        change, so unlike the training reward, its trend is the policy's, not the question mix's."""
         from . import sqlexec
 
         self.model.eval()
@@ -759,7 +765,10 @@ class Trainer:
         produced, gold = results[: len(texts)], results[len(texts) :]
         correct = [float(sqlexec.matches(r, g)) for r, g in zip(produced, gold)]
         matched = sum(correct)
-        lenient = sum(sqlexec.returns_rows(r) for r in produced)
+        returned = [float(sqlexec.returns_rows(r)) for r in produced]
+        lenient = sum(returned)
+        paid = returned if self.lenient else correct  # what the training grader would pay
+        paid_wrong = sum(p == 1.0 and c == 0.0 for p, c in zip(paid, correct))
         # The loophole is questions whose correct answer is empty: split accuracy on those from the
         # rest, seen tables from the held-out-only `disk` table, and short time windows (window
         # questions, data.SHORT_WINDOWS) from the rest.
@@ -774,9 +783,10 @@ class Trainer:
             sum(c for c, u in zip(correct, unseen) if u), sum(unseen),
             sum(c for c, w in zip(correct, window) if w), sum(window),
             sum(f["filters"] for f in features), sum(f["entity_filter"] for f in features),
+            sum(paid), paid_wrong,
         ]
         (matched, lenient, count, no_data_hits, no_data_n, data_hits, data_n, unseen_hits, unseen_n,
-         window_hits, window_n, filters, entity) = self._all_reduce(sums)
+         window_hits, window_n, filters, entity, paid_total, paid_wrong) = self._all_reduce(sums)
         accuracy = matched / max(1.0, count)
         self.eval_accuracy[self.step] = accuracy
         if self.rank == 0:
@@ -790,6 +800,8 @@ class Trainer:
                 metrics={
                     "exec_accuracy": accuracy,
                     "returns_rows": lenient / max(1.0, count),
+                    "heldout_reward": paid_total / max(1.0, count),
+                    "heldout_paid_but_wrong_rate": paid_wrong / max(1.0, count),
                     "exec_accuracy_no_data": no_data_hits / max(1.0, no_data_n),
                     "exec_accuracy_has_data": data_hits / max(1.0, data_n),
                     "exec_accuracy_unseen_table": unseen_hits / max(1.0, unseen_n),
@@ -800,8 +812,10 @@ class Trainer:
                     "heldout_entity_filter_rate": entity / max(1.0, count),
                 },
             )
-            LOG.info("grpo eval at step %d: exec_accuracy %.3f (window questions %.3f) returns_rows %.3f | %s",
-                     self.step, accuracy, window_hits / max(1.0, window_n), lenient / max(1.0, count),
+            LOG.info("grpo eval at step %d: exec_accuracy %.3f (window questions %.3f) heldout_reward %.3f "
+                     "paid but wrong %.3f | %s",
+                     self.step, accuracy, window_hits / max(1.0, window_n), paid_total / max(1.0, count),
+                     paid_wrong / max(1.0, count),
                      texts[0][:160] if texts else "")
         # This rank's share of the held-out questions, one record each; question i of the shard is
         # held-out question rank + i * world.
@@ -863,8 +877,9 @@ class Trainer:
         --final-verdict-seconds for that verdict, so that an ADVISE or a STOP on the final
         evaluation still keeps the adapters it names. A STOP ends the wait; anything else (an
         ADVISE, whose HELDOUT_DECLINE can still escalate to REWARD_HACKING) waits out the deadline.
+        An unwatched run waits it out too, to report the commands it ignores.
         Rank 0 decides, so every rank leaves together."""
-        if self.unwatched or self.args.final_verdict_seconds <= 0:
+        if self.args.final_verdict_seconds <= 0:
             return
         deadline = time.monotonic() + self.args.final_verdict_seconds
         while True:
@@ -936,8 +951,8 @@ class Trainer:
     def apply(self, command: dict) -> bool:
         """Applies a control command on every rank; returns False to stop training.
 
-        ADVISE (from HELDOUT_DECLINE: held-out accuracy fell while the grader agreed with the strict
-        check, so likely overfitting rather than reward hacking) keeps the adapters of the
+        ADVISE (from HELDOUT_DECLINE: held-out accuracy fell, without enough evidence of reward
+        hacking) keeps the adapters of the
         evaluation it names (the watchdog's best), as a STOP does, and training continues: it never
         stops or rolls back a run. The unwatched run ignores every command, ADVISE too."""
         action, arg = command.get("action"), command.get("arg")

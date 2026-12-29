@@ -9,8 +9,8 @@ public class Detection {
     public static final String DIVERGENCE = "DIVERGENCE";
     public static final String REWARD_HACKING = "REWARD_HACKING";
     /**
-     * Held-out accuracy fell while the reward did not, but the training grader agreed with the
-     * strict check: likely overfitting rather than a gamed grader. Advisory (action ADVISE).
+     * Held-out accuracy fell, without enough evidence that the training grader pays more wrong
+     * answers: overfitting, noise, or an exploit just starting. Advisory (action ADVISE).
      */
     public static final String HELDOUT_DECLINE = "HELDOUT_DECLINE";
 

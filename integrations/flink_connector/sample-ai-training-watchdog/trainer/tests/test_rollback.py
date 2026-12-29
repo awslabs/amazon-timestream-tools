@@ -208,16 +208,17 @@ class RollbackTest(unittest.TestCase):
         self.assertGreaterEqual(time.monotonic() - started, 0.5)
         self.assertEqual(self.outcomes(), [advised])
 
-        # No verdict: give up at the deadline. The unwatched run doesn't wait at all.
+        # No verdict: give up at the deadline.
         self.t.emitted.clear()
         started = time.monotonic()
         self.grpo_run([], verdict_seconds=0.5)
         self.assertGreaterEqual(time.monotonic() - started, 0.5)
-        self.t.unwatched = True
-        started = time.monotonic()
-        self.grpo_run([], verdict_seconds=10.0)
-        self.assertLess(time.monotonic() - started, 5.0)  # well short of the 10 s it would wait
         self.assertEqual(self.outcomes(), [])
+
+        # The unwatched run waits too, and reports the STOP it ignores.
+        self.t.unwatched = True
+        self.grpo_run([None] * 5 + [None, dict(stop)], verdict_seconds=0.5)
+        self.assertEqual(self.outcomes(), ["ignored (watchdog off)"])
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "needs torch")

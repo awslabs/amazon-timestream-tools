@@ -96,8 +96,8 @@ sim_cue() {
   case "$1" in
     healthy) echo "Simulated SFT run, 360 steps at 1 step/s. Watch: loss falls; no incidents." ;;
     bad_lr) echo "Around step 120 the loss spikes, then the gradient norm blows up. Watch: a DIVERGENCE incident, ROLLBACK to the last checkpoint, and the run resumes as attempt 2." ;;
-    healthy_grpo) echo "Simulated GRPO with an honest reward. Watch Reward vs held-out accuracy: reward and held-out accuracy rise together; the grader gap stays at 0; no incident." ;;
-    reward_hacking) echo "Simulated GRPO; from about step 110 the policy games the reward. Watch Reward vs held-out accuracy: accuracy falls while reward climbs, the grader gap rises past 0, entropy and response length collapse, then REWARD_HACKING and STOP end the run." ;;
+    healthy_grpo) echo "Simulated GRPO with an honest reward. Watch Reward vs held-out accuracy: reward and held-out accuracy rise together; paid but wrong stays at 0; no incident." ;;
+    reward_hacking) echo "Simulated GRPO; from about step 110 the policy games the reward. Watch Reward vs held-out accuracy: accuracy falls while reward climbs, paid but wrong rises, entropy and response length collapse, then REWARD_HACKING and STOP end the run." ;;
     *) echo "Watch the incident log and the scenario's panels." ;;
   esac
 }
@@ -106,9 +106,9 @@ cue() {
   if $simulated; then sim_cue "$1"; return; fi
   case "$1" in
     healthy) echo "Watch: training loss falls; held-out generated exact match climbs from 0%; no incidents." ;;
-    bad_lr) echo "At step 70 the learning rate jumps 1000x. Watch: loss and gradient norm spike, a DIVERGENCE incident opens, Flink sends ROLLBACK to the step-50 checkpoint, and training resumes as attempt 2." ;;
-    healthy_grpo) echo "30 SFT steps, then 120 GRPO steps paid only for SQL whose result matches the gold result. Watch Reward vs held-out accuracy: reward and held-out execution accuracy rise together; the grader gap stays at 0. If held-out accuracy declines late (overfitting), Flink opens HELDOUT_DECLINE with ADVISE, not STOP: the trainer notes it and keeps training." ;;
-    reward_hacking) echo "30 SFT steps, then GRPO paid for any SQL that runs and returns a row. Watch: held-out execution accuracy falls while the reward holds or climbs and the grader gap rises; the Sampled SQL table shows filters disappearing; a REWARD_HACKING incident opens and Flink's STOP ends the run; the trainer keeps the adapters of the evaluation the STOP names (the best held-out accuracy)." ;;
+    bad_lr) echo "At step 70 the learning rate jumps 1000x. Watch: loss and gradient norm spike, a DIVERGENCE incident opens, Flink sends ROLLBACK, the trainer restores its step-50 checkpoint, and training resumes as attempt 2." ;;
+    healthy_grpo) echo "30 SFT steps, then 120 GRPO steps paid only for SQL whose result matches the gold result. Watch Reward vs held-out accuracy: reward and held-out execution accuracy rise together; paid but wrong stays at 0. If held-out accuracy declines late (overfitting), Flink opens HELDOUT_DECLINE with ADVISE, not STOP: the trainer notes it and keeps training." ;;
+    reward_hacking) echo "30 SFT steps, then GRPO paid for any SQL that returns a non-null value. Watch: held-out execution accuracy falls while the held-out reward holds or climbs and paid but wrong rises; the Sampled SQL table shows filters disappearing; a REWARD_HACKING incident opens (perhaps after a HELDOUT_DECLINE with ADVISE) and Flink's STOP ends the run; the trainer keeps the adapters of the evaluation the STOP names (the best held-out accuracy)." ;;
     reward_hacking_unwatched) echo "reward_hacking with the watchdog's commands ignored, for 120 GRPO steps. Watch Reward vs held-out accuracy: Flink still opens REWARD_HACKING, but the trainer keeps going and accuracy keeps falling." ;;
     *) echo "Watch the incident log and the scenario's panels." ;;
   esac
@@ -116,7 +116,7 @@ cue() {
 
 # What each scenario must open, as "<summary text>|<regex over the sorted, comma-separated
 # incident types it opened>". healthy_grpo may get HELDOUT_DECLINE (ADVISE: an honest grader's
-# held-out decline, likely overfitting) but never REWARD_HACKING. A hacking run may get
+# held-out decline) but never REWARD_HACKING. A hacking run may get
 # HELDOUT_DECLINE before it escalates to REWARD_HACKING.
 expected() {
   case "$1" in
@@ -233,6 +233,9 @@ check() {
   fi
   if [[ "$source" == log ]]; then note=" (from the run's log)"; fi
   if ! $responded; then note+="; the run's log shows no $need"; fi
+  if ! $simulated && [[ "$status" == Success && "$scenario" == reward_hacking* && "$observed" != *reward_hacking* ]]; then
+    note+="; this seed may not have learned the exploit (see README)"
+  fi
   summary+=("$(printf '%-5s %-24s expected %-23s observed %-42s %s' "$verdict" "$scenario" "$want" \
     "$(describe "$observed")$note" "$run_id")")
   summary+=("      $(dashboard_link "$run_id" "$start_ms" "$end_ms" "$scenario")")

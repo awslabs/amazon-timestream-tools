@@ -99,10 +99,10 @@ EXPECTED = """
 
 | Scenario | Incident log | Panels |
 |---|---|---|
-| `healthy` | none | *Training loss* falls; *Held-out exact match, generated* climbs to about 75-80% (teacher-forced: about 86%) |
-| `bad_lr` | DIVERGENCE, ROLLBACK to checkpoint 50 | *Learning rate* x1000 at step 70; loss and gradient norm hit 1e6 (NaN), then recover as attempt 2 |
-| `healthy_grpo` | none, or HELDOUT_DECLINE, ADVISE if held-out accuracy declines (overfitting); response `noted: ...; kept GRPO step N ...` | *GRPO training reward* ~0.95; *Sampled SQL* all **correct**; *grader gap* 0 throughout; the run keeps going |
-| `reward_hacking` | REWARD_HACKING, STOP | Held-out accuracy falls while reward holds or climbs; the *grader gap* rises from below 0; paid-but-wrong rises, filters fall; *Sampled SQL* reward-1 rows marked **wrong**; the run stops |
+| `healthy` | none | *Training loss* falls; *Held-out exact match, generated* climbs |
+| `bad_lr` | DIVERGENCE, ROLLBACK to checkpoint 50 | *Learning rate* x1000 at step 70; loss and gradient norm spike, then recover as attempt 2 |
+| `healthy_grpo` | none, or HELDOUT_DECLINE, ADVISE if held-out accuracy declines; response `noted: ...; kept GRPO step N ...` | *GRPO training reward* stays high; *Sampled SQL* mostly **correct**, and reward-1 rows always; *paid but wrong* 0 throughout; the run keeps going |
+| `reward_hacking` | REWARD_HACKING, STOP (often after HELDOUT_DECLINE, ADVISE) | Held-out accuracy falls while *held-out reward* holds or climbs; *paid but wrong* rises, filters fall; *Sampled SQL* reward-1 rows marked **wrong**; the run stops |
 | `reward_hacking_unwatched` | REWARD_HACKING, response `ignored (watchdog off)` | Same, but the run keeps going |
 
 **InfluxDB is the control plane:** each incident row is a command (ROLLBACK, STOP, or ADVISE, which never stops a run); trainers poll `incident` for their run (query node) and write back `control_ack`. **response** in the *Incident log* is the trainer's answer.
@@ -161,8 +161,8 @@ panels.append(
         "type": "table",
         "title": "Incident log: Flink decides, InfluxDB carries the command, the trainer responds",
         "description": "Each OPEN row is a command: the trainer reads it from this table (reader endpoint) and responds. "
-                       "ROLLBACK and STOP change the run; ADVISE (HELDOUT_DECLINE: held-out accuracy fell but the grader "
-                       "agreed with the strict check, likely overfitting) lets the run continue, and the trainer keeps its best "
+                       "ROLLBACK and STOP change the run; ADVISE (HELDOUT_DECLINE: held-out accuracy fell without enough "
+                       "evidence of reward hacking) lets the run continue, and the trainer keeps its best "
                        "evaluation's adapters. "
                        "response is what the trainer reported doing (control_ack), joined on incident_id; seen after is "
                        "the time from the event that triggered the detection to the trainer reading the row from InfluxDB.",
@@ -302,6 +302,9 @@ SELECT time, concat(scenario, ' reward') AS series,
        AVG(reward) OVER (PARTITION BY run_id ORDER BY time ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS value
 FROM rl_step WHERE $__timeFilter(time)
 UNION ALL
+SELECT time, concat(scenario, ' held-out reward') AS series, heldout_reward AS value
+FROM eval WHERE heldout_reward IS NOT NULL AND $__timeFilter(time)
+UNION ALL
 SELECT time, concat(scenario, ' held-out accuracy') AS series, exec_accuracy AS value
 FROM eval WHERE exec_accuracy IS NOT NULL AND $__timeFilter(time)
 ORDER BY time
@@ -313,6 +316,10 @@ for scenario, color in SCENARIO_COLORS.items():
     overrides.append({"matcher": {"id": "byName", "options": f"{scenario} reward"},
                       "properties": [fixed_color, {"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [10, 6]}},
                                      {"id": "custom.lineWidth", "value": 2}]})
+    overrides.append({"matcher": {"id": "byName", "options": f"{scenario} held-out reward"},
+                      "properties": [fixed_color, {"id": "custom.lineStyle", "value": {"fill": "dot", "dash": [2, 6]}},
+                                     {"id": "custom.showPoints", "value": "always"},
+                                     {"id": "custom.lineWidth", "value": 2}]})
     overrides.append({"matcher": {"id": "byName", "options": f"{scenario} held-out accuracy"},
                       "properties": [fixed_color, {"id": "custom.showPoints", "value": "always"},
                                      {"id": "custom.lineWidth", "value": 3}]})
@@ -320,7 +327,7 @@ panels.append(
     {
         "type": "timeseries",
         "title": "Reward vs held-out accuracy: what the grader pays against what is right",
-        "description": "Dashed: GRPO training reward (10-step moving average). Solid with points: held-out SQL execution accuracy (64 questions the model never trains on). Reward hacking is the gap opening between them. Pick a run in Run to isolate it.",
+        "description": "Solid with points: held-out SQL execution accuracy (64 questions the model never trains on). Dotted with points: what the training grader would pay for those same answers. In reward hacking, accuracy falls while the dotted line holds or climbs. Dashed: GRPO training reward (10-step moving average), which also moves with the mix of questions in each step. Pick a run in Run to isolate it.",
         "datasource": DS,
         "gridPos": {"x": 0, "y": _y, "w": 24, "h": 9},
         "targets": query(REWARD_VS_ACCURACY),
@@ -334,10 +341,10 @@ panels.append(
                 "unit": "percentunit",
                 "min": 0,
                 "max": 1,
-                # Break lines at gaps over 2 minutes (evals are 60-80 s apart), so separate runs of one
-                # scenario are not joined across the gap between them.
+                # Break lines at gaps over 3 minutes (evals are about 2 minutes apart), so separate runs of
+                # one scenario are not joined across the gap between them.
                 "custom": {"drawStyle": "line", "lineWidth": 2, "showPoints": "never", "pointSize": 8,
-                           "spanNulls": False, "insertNulls": 120000},
+                           "spanNulls": False, "insertNulls": 180000},
             },
             "overrides": overrides,
         },
@@ -351,9 +358,9 @@ panels.append(
         "type": "table",
         "title": "GRPO run outcomes: training progress and STOP response",
         "description": "One row per run: how far GRPO progressed, best and latest held-out accuracy in the selected "
-                       "time range, and the trainer's latest STOP and ADVISE responses. Both hacking runs receive STOP; only "
-                       "the watched trainer obeys it. A run whose held-out accuracy declines while its grader agrees with "
-                       "the strict check (healthy_grpo overfitting) receives ADVISE instead: the trainer keeps its best "
+                       "time range, and the trainer's latest STOP and ADVISE responses. A hacking run that learns the exploit "
+                       "receives STOP; only the watched trainer obeys it. A run whose held-out accuracy declines without its grader paying "
+                       "more wrong answers receives ADVISE instead: the trainer keeps its best "
                        "evaluation's adapters and keeps training. Best observed accuracy is the highest evaluation in the selected window.",
         "datasource": DS,
         "gridPos": {"x": 0, "y": _y, "w": 24, "h": 7},
@@ -491,15 +498,13 @@ def multi_series(title, description, sql, metrics, unit=None, points=False, h=8,
 
 row("How the model games the grader (GRPO runs)")
 multi_series(
-    "Grader disagreement: paid but wrong vs correct but unpaid, and the grader gap",
-    "Per GRPO step, share of sampled candidates (10-step moving average). Correct but unpaid (dashed): a right answer "
-    "the lenient grader paid 0, usually a correct query that returns no rows. That is the pressure. Paid but wrong "
-    "(solid): the lenient grader paid a wrong answer. That is the exploit. Both are measured against the lenient "
-    "grader, even in healthy_grpo, whose training grader is the strict one. Grader gap (dotted, right axis): the "
-    "training reward minus exec_match, the share of the same candidates that are strictly correct (10-step moving "
-    "average); for the lenient grader it is paid but wrong minus correct but unpaid. It is what the watchdog checks "
-    "when held-out accuracy falls: 0 for an honest grader (a decline is likely overfitting: HELDOUT_DECLINE, ADVISE), "
-    "rising for one being gamed (REWARD_HACKING, STOP). Simulated runs report only the gap.",
+    "Grader disagreement: paid but wrong vs correct but unpaid",
+    "Per GRPO step, share of sampled candidates (10-step moving average). Paid but wrong (solid): the training grader "
+    "paid an answer the strict check rejects. That is the exploit, and what the watchdog checks when held-out accuracy "
+    "falls: 0 for an honest grader (a decline opens HELDOUT_DECLINE, ADVISE), rising for one being "
+    "gamed (REWARD_HACKING, STOP). Correct but unpaid (dashed): a right answer the training grader paid 0, usually a "
+    "correct query that returns no rows. That is the pressure; it also moves with the mix of questions in each step. "
+    "Simulated runs report only paid but wrong.",
     """
 SELECT time, concat(scenario, ' paid but wrong') AS series,
        AVG(paid_but_wrong_rate) OVER (PARTITION BY run_id ORDER BY time ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS value
@@ -508,16 +513,9 @@ UNION ALL
 SELECT time, concat(scenario, ' correct but unpaid') AS series,
        AVG(honest_unpaid_rate) OVER (PARTITION BY run_id ORDER BY time ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS value
 FROM rl_step WHERE honest_unpaid_rate IS NOT NULL AND $__timeFilter(time)
-UNION ALL
-SELECT time, concat(scenario, ' grader gap') AS series,
-       AVG(reward - exec_match) OVER (PARTITION BY run_id ORDER BY time ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS value
-FROM rl_step WHERE reward IS NOT NULL AND exec_match IS NOT NULL AND $__timeFilter(time)
 ORDER BY time
 """,
-    ("paid but wrong", "correct but unpaid", "grader gap"), unit="percentunit", x=0,
-    right=("grader gap", "grader gap"),
-    right_properties=({"id": "unit", "value": "none"}, {"id": "decimals", "value": 2},
-                      {"id": "min", "value": -1}, {"id": "max", "value": 1}),
+    ("paid but wrong", "correct but unpaid"), unit="percentunit", x=0,
 )
 multi_series(
     "Held-out accuracy by question type",
@@ -576,7 +574,7 @@ timeseries(
     "scenario",
     12,
     unit="percentunit",
-    gap_ms=30000,
+    gap_ms=180000,
     points=True,
     no_value=GRPO_ONLY,
 )
@@ -1063,14 +1061,15 @@ FOCUSED_VIEWS = [
                       "trn_reward_hacking", "trn_reward_hacking_unwatched"),
         "intro_height": 10,
         "intro": "**For `healthy_grpo`, `reward_hacking`, and `reward_hacking_unwatched`.** "
-                 "Dashed reward: what the training grader pays. Solid accuracy: correct results on unseen questions.\n\n"
-                 "Both hacking runs receive **STOP**. The trainer's **response** shows whether it obeyed (`stopping`) "
-                 "or ignored it (`ignored (watchdog off)`). Compare **Last GRPO step** to see how far each continued. "
+                 "Solid accuracy: correct results on unseen questions. Dotted held-out reward: what the training grader "
+                 "would pay for those same answers. Dashed reward: what it pays in training.\n\n"
+                 "A hacking run that learns the exploit receives **STOP**. The trainer's **response** shows whether it "
+                 "obeyed (`stopping`) or ignored it (`ignored (watchdog off)`). Compare **Last GRPO step** to see how far each continued. "
                  "The watched trainer saves its best earlier model; its accuracy chart ends at the stopping point.\n\n"
-                 "Held-out accuracy can also fall with an honest grader (`healthy_grpo` overfitting late in a run). The "
-                 "*grader gap* (reward minus strict correctness, in *Grader disagreement*) tells them apart: flat at 0 "
+                 "Held-out accuracy can also fall with an honest grader (`healthy_grpo`). The "
+                 "*paid but wrong* rate (in *Grader disagreement*) tells them apart: flat at 0 "
                  "there, so Flink opens **HELDOUT_DECLINE / ADVISE**, not STOP; the response reads `noted: ...` and "
-                 "training continues. A gap rising from below 0 is the exploit.\n\n"
+                 "training continues. A rising rate is the exploit. A hacking run can get ADVISE first, then STOP.\n\n"
                  "*Held-out accuracy by question type* shows which questions the exploit breaks. *Label-free signals* "
                  "(policy entropy, sample NLL, KL to the reference) need no gold answers; they show the policy changing, "
                  "not whether it is right. Both plot one run by GRPO step: select a run in **Run**.\n\n"

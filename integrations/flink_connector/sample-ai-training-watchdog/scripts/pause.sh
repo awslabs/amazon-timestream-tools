@@ -8,6 +8,7 @@
 # Resume with scripts/preflight.sh --start-host. The rest of the stack keeps running; destroy it
 # when finished for good (README: Tear down).
 set -euo pipefail
+[[ $# == 0 || "$*" == --force ]] || { echo "usage: pause.sh [--force]" >&2; exit 1; }
 . "$(dirname "$0")/env.sh"   # optional settings from .env (see .env.example)
 cd "$(dirname "$0")/.."
 export AWS_REGION=${DEPLOY_REGION:-us-east-1}

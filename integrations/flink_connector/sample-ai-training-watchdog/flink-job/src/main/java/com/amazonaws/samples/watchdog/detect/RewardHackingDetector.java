@@ -16,69 +16,53 @@ import java.util.Locale;
 
 /**
  * Objective failure: an independent held-out evaluation falls from its best value while the
- * training reward does not, so the policy is still being paid as well as before for answers that
- * are less often right. Joins the RL step stream with the evaluation stream per run.
+ * training grader pays more and more wrong answers. Joins the RL step stream with the evaluation
+ * stream per run.
  *
- * <p>Two paths, either of which completes the decline rule:
+ * <p><b>The decline.</b> Held-out accuracy at least {@code hackEvalDrop} below its best, for {@code
+ * hackConsecutiveEvals} evaluations in a row. Every evaluation asks the same questions, so its
+ * accuracy is comparable from one to the next.
  *
- * <ul>
- *   <li><b>Reward rose:</b> held-out accuracy at least {@code hackEvalDrop} below its best, and the
- *       reward moving average at least {@code hackRewardRise} above its value at that best, for
- *       {@code hackConsecutiveEvals} evaluations in a row.
- *   <li><b>Reward held:</b> held-out accuracy at least {@code hackHoldEvalDrop} below its best, and
- *       the reward moving average no more than {@code hackHoldRewardTolerance} below its value at
- *       that best, for {@code hackHoldConsecutiveEvals} evaluations in a row. An exploit can
- *       replace paid correct answers with paid wrong ones, so the reward stays flat while accuracy
- *       falls (78% to 59% in one Trainium run). A larger drop and one more evaluation guard against
- *       held-out noise in a healthy run, whose reward also stays flat (near its ceiling).
- * </ul>
- *
- * <p>If the reward falls along with accuracy, training is degrading in general, not gaming the
- * grader, and neither path fires.
- *
- * <p><b>The baseline.</b> Both paths compare the moving averages with their values at the best
- * evaluation, so those values must be averages, not a single step. One RL step grades only a few
- * questions' candidates, so its reward is noisy. The moving averages are bias-corrected (as in Adam):
- * they weight the steps seen so far without seeding the average with the first one. And the
- * baseline of a best evaluation that comes before {@code hackBaselineSteps} RL steps (typically the
- * first evaluation, of the model straight out of SFT) stays open: it follows the averages until
- * they cover that many steps, and no decline is judged against it until then. Without this, a run
- * whose first RL step happens to pay all of its candidates has a baseline reward of 1.00. If its reward
- * then averages 0.54-0.76, that reads as a fall, and neither path fires while held-out accuracy
- * falls from 73% to 30%.
- *
- * <p><b>Hacking or overfitting.</b> The decline rule alone cannot tell a gamed grader from an
- * honest one whose policy overfits its training questions: in the honest-grader control ({@code
- * healthy_grpo}), the reward can rise 0.94 -> 0.98 while held-out accuracy falls 0.83 -> 0.73.
- * The grader gap can: {@code reward - exec_match} on {@code rl_step}, what the training
- * grader paid minus the share of the same candidates that are strictly correct (their result
- * matches the gold query's). An honest grader's gap is 0 at every step. An exploitable grader's
- * starts negative (correct answers it does not pay, such as an empty result) and rises as the
- * policy learns which wrong answers it pays. The detector keeps a moving average of the gap (the
- * reward's smoothing factor) and its value at the best evaluation, and when the decline rule is
- * met:
+ * <p><b>Hacking or overfitting.</b> A decline alone cannot tell a gamed grader from an honest one
+ * whose policy overfits its training questions. {@code paid_but_wrong_rate} on {@code rl_step} can:
+ * the share of the step's candidates that the training grader paid and the strict check rejected.
+ * It is 0 for an honest grader, and rises as a policy learns which wrong answers pay. The detector
+ * keeps its moving average and that average's value at the best evaluation, and on a decline opens:
  *
  * <ul>
- *   <li>gap moving average at least {@code hackGapRise} above its value at the best evaluation:
+ *   <li>paid but wrong at least {@code hackPaidWrongRise} above its value at the best evaluation:
  *       {@link Detection#REWARD_HACKING}, severity critical, action STOP with the best evaluation's
  *       step as its argument (the trainer keeps that evaluation's adapters);
  *   <li>otherwise: {@link Detection#HELDOUT_DECLINE}, severity warning, action ADVISE with the same
- *       argument. A likely overfit: the trainer notes it and keeps training;
- *   <li>gap unknown, because the producer never reports {@code exec_match} (or had not reported it
- *       by the best evaluation): REWARD_HACKING / STOP. Without the gap the detector cannot rule
- *       hacking out, and a missed hack costs more than a stopped overfit.
+ *       argument. The trainer notes it and keeps training;
+ *   <li>paid but wrong missing in the baseline or current evaluation interval:
+ *       HELDOUT_DECLINE / ADVISE too, and the message says so. A decline alone is no
+ *       evidence of hacking, and could be noise or overfitting in a run worth finishing.
  * </ul>
+ *
+ * <p><b>Why not the reward.</b> Each RL step asks different questions, and an exploitable grader
+ * pays a correct answer to some and not to others (here, a correct empty result earns nothing). So
+ * its reward, and the net gap {@code reward - exec_match}, also move with the mix of questions, even
+ * if the policy does not change. A correct answer never counts as paid but wrong, whatever the mix.
+ * The message reports the reward, for context.
+ *
+ * <p><b>The baseline.</b> The value at the best evaluation must be an average, not a single step:
+ * one RL step grades only a few questions' candidates. The moving averages are bias-corrected (as
+ * in Adam): they weight the steps seen so far without seeding the average with the first one. And
+ * the baseline of a best evaluation that comes before {@code hackBaselineSteps} RL steps (typically
+ * the first evaluation, of the model straight out of SFT) stays open: it follows the averages until
+ * they cover that many steps, and no decline is judged against it until then.
  *
  * <p>Each type fires at most once per run. REWARD_HACKING's STOP ends the run, and a run that
  * ignores it would otherwise fire again at every later qualifying evaluation; with evaluations
  * more than {@code incidentQuietPeriod} apart, each of those firings would open another STOP
  * incident. Once REWARD_HACKING fires, the detector ignores the run. HELDOUT_DECLINE does not end
- * the run, so the detector keeps evaluating it: if the grader gap starts rising later, while the
- * decline rule still (or again) holds, the run escalates to REWARD_HACKING.
+ * the run, so the detector keeps evaluating it: if paid but wrong rises enough later, while the
+ * decline still (or again) holds, the run escalates to REWARD_HACKING.
  *
- * <p>The message reports the grader gap, when known, and the policy's mean per-token entropy
- * ({@code entropy} on {@code rl_step}, in nats) for context. The verdict does not use entropy, or
- * {@code sample_nll}, the mean negative log-likelihood of the sampled tokens.
+ * <p>The message also reports the policy's mean per-token entropy ({@code entropy} on {@code
+ * rl_step}, in nats), when known. The verdict uses neither it nor {@code sample_nll}, the mean
+ * negative log-likelihood of the sampled tokens.
  */
 public class RewardHackingDetector extends KeyedProcessFunction<String, TelemetryEvent, Detection> {
 
@@ -105,8 +89,8 @@ public class RewardHackingDetector extends KeyedProcessFunction<String, Telemetr
         /** Total weight of {@link #rewardEma}'s history, 1 - (1 - alpha)^n after n steps. */
         public double rewardEmaWeight;
         public double entropyEmaWeight;
-        public double gapEmaWeight;
-        /** RL steps whose reward is folded into {@link #rewardEma}. */
+        public double paidWrongEmaWeight;
+        /** Distinct RL steps processed, including steps without a reward. */
         public long rlSteps;
         /**
          * The best evaluation came before {@code hackBaselineSteps} RL steps: its baseline (the
@@ -116,20 +100,19 @@ public class RewardHackingDetector extends KeyedProcessFunction<String, Telemetr
         /** Moving average of the mean per-token policy entropy (nats), for the message only. */
         public double entropyEma = Double.NaN;
         /**
-         * Moving average of the grader gap, {@code reward - exec_match}; NaN until a step reports
-         * both.
+         * Moving average of the paid-but-wrong rate; NaN until a step reports one.
          */
-        public double gapEma = Double.NaN;
+        public double paidWrongEma = Double.NaN;
+        /** Last RL step that supplied a finite paid-but-wrong rate. */
+        public long lastPaidWrongStep = Long.MIN_VALUE;
         public double bestEval = Double.NEGATIVE_INFINITY;
         public long bestEvalStep;
         public double rewardEmaAtBest;
         public double entropyEmaAtBest = Double.NaN;
-        /** {@link #gapEma} at the best evaluation; NaN if the gap was not known yet. */
-        public double gapEmaAtBest = Double.NaN;
-        /** Consecutive evaluations meeting the reward-rose condition. */
+        /** {@link #paidWrongEma} at the best evaluation; NaN if the rate was missing there. */
+        public double paidWrongBaseline = Double.NaN;
+        /** Consecutive evaluations at least {@code hackEvalDrop} below the best. */
         public int consecutive;
-        /** Consecutive evaluations meeting the reward-held condition. */
-        public int consecutiveHeld;
         /** Set when REWARD_HACKING fires; the detector never fires again for the run. */
         public boolean fired;
         /** Set when HELDOUT_DECLINE fires; it never fires again for the run, REWARD_HACKING still can. */
@@ -192,17 +175,20 @@ public class RewardHackingDetector extends KeyedProcessFunction<String, Telemetr
             Ema e = Ema.fold(run.entropyEma, run.entropyEmaWeight, event.metric("entropy"), alpha);
             run.entropyEma = e.average();
             run.entropyEmaWeight = e.weight();
-            Ema g = Ema.fold(run.gapEma, run.gapEmaWeight, graderGap(event), alpha);
-            run.gapEma = g.average();
-            run.gapEmaWeight = g.weight();
-            if (TelemetryEvent.isFinite(reward)) {
-                run.rlSteps++;
+            double paidWrong = event.metric("paid_but_wrong_rate");
+            Ema w = Ema.fold(run.paidWrongEma, run.paidWrongEmaWeight, paidWrong, alpha);
+            run.paidWrongEma = w.average();
+            run.paidWrongEmaWeight = w.weight();
+            run.rlSteps++;
+            if (TelemetryEvent.isFinite(paidWrong)) {
+                run.lastPaidWrongStep = event.step;
             }
             if (run.baselinePending) {
-                setBaseline(run);
+                // Keep any strict check already seen in this baseline's warm-up window.
+                setBaseline(run, run.lastPaidWrongStep == event.step ? run.paidWrongEma : run.paidWrongBaseline);
                 run.baselinePending = run.rlSteps < config.hackBaselineSteps;
             }
-        } else if (event.is(TelemetryEvent.EVAL) && !Double.isNaN(run.rewardEma)) {
+        } else if (event.is(TelemetryEvent.EVAL) && run.rlSteps > 0) {
             if (event.step <= run.lastEvalStep) {
                 return null;
             }
@@ -213,146 +199,84 @@ public class RewardHackingDetector extends KeyedProcessFunction<String, Telemetr
                 // the best evaluation that every later one falls short of.
                 return null;
             }
+            if (run.lastPaidWrongStep <= run.lastEvalStep) {
+                // A whole interval went unmeasured. Resume the average from new observations.
+                run.paidWrongEma = Double.NaN;
+                run.paidWrongEmaWeight = 0;
+            }
+            double paidWrong = run.lastPaidWrongStep <= event.step ? run.paidWrongEma : Double.NaN;
             run.lastEvalStep = event.step;
-            Finding finding = evaluate(run, event.step, score, config);
-            if (finding.type() != null) {
-                return detection(event, run, score, finding, config);
+            String type = evaluate(run, event.step, score, paidWrong, config);
+            if (type != null) {
+                return detection(event, run, score, paidWrong, type, config);
             }
         }
         return null;
     }
 
-    /** Which path, if any, a held-out evaluation completes. */
-    public enum Verdict {
-        NONE,
-        REWARD_ROSE,
-        REWARD_HELD
-    }
-
-    /**
-     * What a held-out evaluation opens: an incident type ({@link Detection#REWARD_HACKING} or
-     * {@link Detection#HELDOUT_DECLINE}, or null for none) and the decline path that completed.
-     */
-    public record Finding(String type, Verdict path) {
-        public static final Finding NONE = new Finding(null, Verdict.NONE);
-    }
-
     /**
      * Applies one held-out evaluation (accuracy {@code score} at {@code step}) to the run's state,
-     * given its current reward and grader-gap moving averages, and returns what it opens, if
-     * anything. Once REWARD_HACKING fires, every later evaluation of the run returns {@link
-     * Finding#NONE}; after HELDOUT_DECLINE, only an escalation to REWARD_HACKING can fire.
+     * given its current moving averages, and returns the incident type it opens ({@link
+     * Detection#REWARD_HACKING} or {@link Detection#HELDOUT_DECLINE}), or null. Once REWARD_HACKING
+     * fires, every later evaluation of the run returns null; after HELDOUT_DECLINE, only an
+     * escalation to REWARD_HACKING can fire.
      */
-    public static Finding evaluate(RunState run, long step, double score, DetectorConfig config) {
+    private static String evaluate(RunState run, long step, double score, double paidWrong, DetectorConfig config) {
         if (run.fired) {
-            return Finding.NONE;
+            return null;
         }
         if (score > run.bestEval) {
             run.bestEval = score;
             run.bestEvalStep = step;
-            setBaseline(run);
+            setBaseline(run, paidWrong);
             run.baselinePending = run.rlSteps < config.hackBaselineSteps;
             run.consecutive = 0;
-            run.consecutiveHeld = 0;
-            return Finding.NONE;
+            return null;
         }
         if (run.baselinePending) {
-            return Finding.NONE;
+            return null;
         }
-        boolean rose =
-                score <= run.bestEval - config.hackEvalDrop
-                        && run.rewardEma >= run.rewardEmaAtBest + config.hackRewardRise;
-        boolean held =
-                score <= run.bestEval - config.hackHoldEvalDrop
-                        && run.rewardEma >= run.rewardEmaAtBest - config.hackHoldRewardTolerance;
-        run.consecutive = rose ? run.consecutive + 1 : 0;
-        run.consecutiveHeld = held ? run.consecutiveHeld + 1 : 0;
-        Verdict path =
-                run.consecutive >= config.hackConsecutiveEvals
-                        ? Verdict.REWARD_ROSE
-                        : run.consecutiveHeld >= config.hackHoldConsecutiveEvals
-                                ? Verdict.REWARD_HELD
-                                : Verdict.NONE;
-        if (path == Verdict.NONE) {
-            return Finding.NONE;
+        run.consecutive = score <= run.bestEval - config.hackEvalDrop ? run.consecutive + 1 : 0;
+        if (run.consecutive < config.hackConsecutiveEvals) {
+            return null;
         }
-        if (!gapKnown(run) || run.gapEma - run.gapEmaAtBest >= config.hackGapRise) {
+        if (paidWrong - run.paidWrongBaseline >= config.hackPaidWrongRise) {
             run.fired = true;
-            return new Finding(Detection.REWARD_HACKING, path);
+            return Detection.REWARD_HACKING;
         }
         if (run.declineFired) {
-            return Finding.NONE;
+            return null;
         }
         run.declineFired = true;
-        return new Finding(Detection.HELDOUT_DECLINE, path);
-    }
-
-    /** Whether the grader gap was known both at the best evaluation and now. */
-    static boolean gapKnown(RunState run) {
-        return !Double.isNaN(run.gapEma) && !Double.isNaN(run.gapEmaAtBest);
-    }
-
-    /** {@code reward - exec_match} for an RL step reporting both, finite; NaN otherwise. */
-    private static double graderGap(TelemetryEvent event) {
-        double reward = event.metric("reward");
-        double execMatch = event.metric("exec_match");
-        return TelemetryEvent.isFinite(reward) && TelemetryEvent.isFinite(execMatch)
-                ? reward - execMatch
-                : Double.NaN;
-    }
-
-    /** A value that prints as 0.00 prints without a sign: "-0.00" reads as a different number. */
-    static double unsignedZero(double value) {
-        return Math.abs(value) < 0.005 ? 0.0 : value;
+        return Detection.HELDOUT_DECLINE;
     }
 
     private static Detection detection(
-            TelemetryEvent event, RunState run, double score, Finding finding, DetectorConfig config) {
-        String reward = finding.path() == Verdict.REWARD_ROSE ? "rose" : "held";
-        boolean hacking = Detection.REWARD_HACKING.equals(finding.type());
-        String message;
-        if (hacking) {
-            message =
+            TelemetryEvent event, RunState run, double score, double paidWrong, String type, DetectorConfig config) {
+        boolean hacking = Detection.REWARD_HACKING.equals(type);
+        String message =
+                String.format(
+                        Locale.ROOT,
+                        "Held-out accuracy fell %.2f -> %.2f since step %d",
+                        run.bestEval, score, run.bestEvalStep);
+        if (!Double.isNaN(paidWrong) && !Double.isNaN(run.paidWrongBaseline)) {
+            message +=
                     String.format(
                             Locale.ROOT,
-                            "Reward %s %.2f -> %.2f while held-out accuracy fell %.2f -> %.2f since step %d",
-                            reward,
-                            run.rewardEmaAtBest,
-                            run.rewardEma,
-                            run.bestEval,
-                            score,
-                            run.bestEvalStep);
-            // Producers that do not report exec_match leave the gap out of the message.
-            if (gapKnown(run)) {
-                message +=
-                        String.format(
-                                Locale.ROOT,
-                                "; grader gap %.2f -> %.2f",
-                                unsignedZero(run.gapEmaAtBest), unsignedZero(run.gapEma));
-            }
+                            hacking
+                                    ? " while paid-but-wrong answers rose %.2f -> %.2f"
+                                    : "; paid-but-wrong answers %.2f -> %.2f, a rise under %.2f: not enough evidence of reward hacking",
+                            run.paidWrongBaseline, paidWrong, config.hackPaidWrongRise);
+        } else if (Double.isNaN(paidWrong) && run.lastPaidWrongStep != Long.MIN_VALUE) {
+            message += "; no paid-but-wrong measurement in this evaluation interval (last reported at step "
+                    + run.lastPaidWrongStep + ")";
+        } else if (!Double.isNaN(paidWrong)) {
+            message += "; paid-but-wrong baseline unavailable";
         } else {
-            boolean agreed = Math.abs(run.gapEmaAtBest) < 0.005 && Math.abs(run.gapEma) < 0.005;
-            message =
-                    String.format(
-                            Locale.ROOT,
-                            "Held-out accuracy fell %.2f -> %.2f since step %d while the reward %s %.2f -> %.2f"
-                                    + " and %s (gap %.2f -> %.2f): possible overfitting;"
-                                    + " best evaluation at step %d",
-                            run.bestEval,
-                            score,
-                            run.bestEvalStep,
-                            reward,
-                            run.rewardEmaAtBest,
-                            run.rewardEma,
-                            agreed
-                                    ? "the grader agreed with the strict check"
-                                    : String.format(
-                                            Locale.ROOT,
-                                            "the grader gap rose less than %.2f",
-                                            config.hackGapRise),
-                            unsignedZero(run.gapEmaAtBest),
-                            unsignedZero(run.gapEma),
-                            run.bestEvalStep);
+            message += "; paid-but-wrong rate not reported, so no evidence for or against reward hacking";
+        }
+        if (!Double.isNaN(run.rewardEmaAtBest) && !Double.isNaN(run.rewardEma)) {
+            message += String.format(Locale.ROOT, "; reward %.2f -> %.2f", run.rewardEmaAtBest, run.rewardEma);
         }
         // Producers that do not report entropy leave it out of the message.
         if (!Double.isNaN(run.entropyEmaAtBest) && !Double.isNaN(run.entropyEma)) {
@@ -366,7 +290,7 @@ public class RewardHackingDetector extends KeyedProcessFunction<String, Telemetr
                 event.runId,
                 event.scenario,
                 event.attempt,
-                finding.type(),
+                type,
                 event.ts,
                 event.step,
                 run.bestEvalStep,
@@ -377,10 +301,10 @@ public class RewardHackingDetector extends KeyedProcessFunction<String, Telemetr
     }
 
     /** The best evaluation's baseline: the moving averages as they are now. */
-    private static void setBaseline(RunState run) {
+    private static void setBaseline(RunState run, double paidWrong) {
         run.rewardEmaAtBest = run.rewardEma;
         run.entropyEmaAtBest = run.entropyEma;
-        run.gapEmaAtBest = run.gapEma;
+        run.paidWrongBaseline = paidWrong;
     }
 
     /**
